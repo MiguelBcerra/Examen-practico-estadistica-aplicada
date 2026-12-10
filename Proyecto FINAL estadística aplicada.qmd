@@ -1,0 +1,1264 @@
+---
+title: "Composición del gasto en alimentos de los hogares por entidad y zona geográfica"
+subtitle: "EDA, mapas, estimación por intervalos, pruebas t, ANOVA con Tukey, PCA y clusters"
+author: "Miguel Ángel Becerra Hernández Luis Manuel Duran Naches Arthur Alonso Luna Santoyo Jesús Leonardo Villanueva Barrón Alexander Fuentes Gómez  Dante Emiliano Diurquiz Andrade"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  message: false
+  warning: false
+---
+
+# Contexto, datos y pregunta de investigación
+
+**Base de datos:** `alimentos_porcentaje.csv`, con 32 filas (una por entidad federativa) y estas columnas:
+
+| Tipo | Columnas |
+|---|---|
+| Identificadores | `CVE_ENT` (clave INEGI a 2 dígitos), `NOM_ENT`, `ABR_ENT` |
+| Factor de agrupación | `ZONA` (NORTE, CENTRO, SUR) |
+| Variables numéricas | Participación porcentual (%) de 15 rubros en el gasto total en alimentos: `cereales`, `carnes`, `pescado`, `leche`, `huevo`, `aceites`, `tuberculo`, `verduras`, `frutas`, `azucar`, `cafe`, `especias`, `otros_alim`, `bebidas`, `ali_fuera` |
+| Control | `suma_alimentos` (= 100 en todas las filas) |
+
+**Pregunta de investigación:** ¿cambia la *estructura* del gasto en alimentos de los hogares mexicanos entre las zonas Norte, Centro y Sur? ¿Qué rubros explican esas diferencias, y qué patrones de consumo agrupan a las entidades?
+
+::: {.callout-note}
+## Consideraciones metodológicas
+
+1. **Unidad de análisis = entidad, no hogar.** La base es un agregado estatal (construida a partir del concentrado de hogares de la ENIGH y con los factores de expansión ya aplicados). Por eso las conclusiones se refieren a *patrones estatales*. No se pueden trasladar al hogar individual sin caer en la falacia ecológica, y con $n = 32$ la potencia estadística es limitada.
+2. **Datos composicionales.** Los 15 rubros suman 100 %. Si uno sube, otro tiene que bajar, así que las variables no son independientes entre sí. Esto afecta sobre todo al PCA (aparece un eigenvalor ≈ 0). En la sección de PCA se incluye una verificación de sensibilidad con la transformación log-cociente centrado (CLR).
+3. **El ANOVA por entidad no es posible** porque hay una sola observación por estado y no queda varianza dentro de grupos. Por eso el factor de comparación del ANOVA es `ZONA`. Si más adelante se trabaja con la base a nivel hogar (`concentradohogar`), el mismo código sirve con `NOM_ENT` como factor: basta con cambiar `factor_anova` (ver la sección de ANOVA).
+:::
+
+# Preprocesamiento
+
+## Paquetes y rutas
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(sf)
+library(viridis)
+library(knitr)
+library(kableExtra)
+library(multcomp)
+library(factoextra)
+library(plotly)
+# {patchwork} es opcional: si está instalado, junta gráficos; si no, se muestran por separado
+tiene_patchwork <- requireNamespace("patchwork", quietly = TRUE)
+
+# ---- RUTAS: ajusta aquí si tus archivos están en otra carpeta -------------
+ruta_datos <- "alimentos_porcentaje.csv"
+# El shapefile se busca AUTOMÁTICAMENTE en cualquier subcarpeta del proyecto
+# (datos/, datos_mapa/, datos_mapa/datos_mapa/, etc.). No hace falta escribir la ruta.
+ruta_shp <- list.files(".", pattern = "^00ent\\.shp$", recursive = TRUE,
+                       full.names = TRUE, ignore.case = TRUE)[1]
+if (is.na(ruta_shp)) ruta_shp <- ""   # no se encontró
+ruta_rds   <- "resultados/tukey_glht.rds"
+dir.create("resultados", showWarnings = FALSE)
+
+tiene_mapa <- nzchar(ruta_shp) && file.exists(ruta_shp)   # si no existe, se usa un gráfico alternativo
+message("Shapefile usado: ", if (tiene_mapa) ruta_shp else "NINGUNO (se usará gráfico alternativo)")
+
+# Helper para tablas con formato uniforme
+tabla <- function(df, cap, dig = 2) {
+  kable(df, digits = dig, caption = cap, format.args = list(big.mark = ",")) |>
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                  full_width = FALSE)
+}
+theme_set(theme_minimal(base_size = 12))
+
+# ---- PARÁMETROS GENERALES ------------------------------------------------
+alpha   <- 0.05       # nivel de significancia
+var_obj <- "carnes"   # <-- variable objetivo para los cálculos paso a paso
+```
+
+## Carga, validación y recodificación
+
+`CVE_ENT` se lee como texto para no perder el cero inicial ("01", "02", …). Es la llave de unión con el shapefile. `ZONA` se convierte en factor ordenado de norte a sur.
+
+```{r}
+#| label: carga
+alim_raw <- read_csv(ruta_datos, col_types = cols(CVE_ENT = col_character()))
+
+# Rubros numéricos (se excluye suma_alimentos porque es una constante)
+vars_alim <- c("cereales", "carnes", "pescado", "leche", "huevo", "aceites",
+               "tuberculo", "verduras", "frutas", "azucar", "cafe", "especias",
+               "otros_alim", "bebidas", "ali_fuera")
+
+# Etiquetas legibles para gráficos y tablas
+etiquetas <- c(cereales = "Cereales", carnes = "Carnes", pescado = "Pescados y mariscos",
+               leche = "Leche y derivados", huevo = "Huevo", aceites = "Aceites y grasas",
+               tuberculo = "Tubérculos", verduras = "Verduras y legumbres",
+               frutas = "Frutas", azucar = "Azúcar y mieles", cafe = "Café, té y chocolate",
+               especias = "Especias y aderezos", otros_alim = "Otros alimentos",
+               bebidas = "Bebidas", ali_fuera = "Alimentos fuera del hogar")
+
+# Comprobar que no falte ninguna columna esperada
+faltantes <- setdiff(c("CVE_ENT", "NOM_ENT", "ABR_ENT", "ZONA", vars_alim), names(alim_raw))
+if (length(faltantes) > 0) stop("Faltan columnas: ", paste(faltantes, collapse = ", "))
+
+alim <- alim_raw |>
+  mutate(
+    CVE_ENT = str_pad(CVE_ENT, 2, pad = "0"),
+    ZONA    = factor(str_to_upper(str_trim(ZONA)), levels = c("NORTE", "CENTRO", "SUR")),
+    NOM_ENT = factor(NOM_ENT),
+    ABR_ENT = factor(ABR_ENT),
+    across(all_of(vars_alim), as.numeric)
+  )
+
+# Validaciones: suma 100, sin NA, 32 entidades únicas
+validacion <- tibble(
+  Chequeo = c("Entidades únicas", "NA en rubros", "Suma de rubros (mín.)", "Suma de rubros (máx.)"),
+  Valor   = c(n_distinct(alim$CVE_ENT),
+              sum(is.na(alim[vars_alim])),
+              min(rowSums(alim[vars_alim])),
+              max(rowSums(alim[vars_alim])))
+)
+tabla(validacion, "Validación de la base")
+```
+
+```{r}
+#| label: tabla-zonas
+alim |> count(ZONA, name = "Entidades") |> tabla("Entidades por zona")
+```
+
+Los grupos están desbalanceados (Norte = 10, Centro = 14, Sur = 8). Esto no invalida el ANOVA de una vía, pero lo hace más sensible a la heterogeneidad de varianzas. Por eso se revisa ese supuesto en la sección de verificación de supuestos del ANOVA.
+
+## Formato largo
+
+```{r}
+#| label: formato-largo
+alim_long <- alim |>
+  pivot_longer(all_of(vars_alim), names_to = "rubro", values_to = "pct") |>
+  mutate(rubro_lab = factor(etiquetas[rubro], levels = etiquetas))
+```
+
+## Valores atípicos
+
+En lugar de eliminar observaciones, se **identifican** con la regla de Tukey ($Q_1 - 1.5\,IQR$, $Q_3 + 1.5\,IQR$). Con solo 32 entidades, borrar un estado significaría perder un territorio real del análisis. Además, los extremos aquí reflejan patrones regionales genuinos (por ejemplo, el peso de las carnes en Tabasco), no errores de captura.
+
+```{r}
+#| label: atipicos
+atipicos <- alim_long |>
+  group_by(rubro_lab) |>
+  mutate(q1 = quantile(pct, .25), q3 = quantile(pct, .75), iqr = q3 - q1,
+         atipico = pct < q1 - 1.5 * iqr | pct > q3 + 1.5 * iqr) |>
+  filter(atipico) |>
+  ungroup() |>
+  select(Rubro = rubro_lab, Entidad = NOM_ENT, Zona = ZONA, `%` = pct) |>
+  arrange(Rubro, desc(`%`))
+
+tabla(atipicos, "Entidades atípicas por rubro (regla 1.5 × IQR) — se conservan en el análisis")
+
+# Marcador: si decides excluir atípicos, descomenta y ajusta
+# alim <- alim |> filter(!ABR_ENT %in% c("TAB"))
+```
+
+# Análisis exploratorio de datos (EDA)
+
+## Media nacional
+
+Es el promedio simple de las 32 entidades: cada estado pesa lo mismo, sin ponderar por población. Para una media nacional ponderada habría que usar el número de hogares de cada entidad (no viene en la base). *Marcador:* si se agrega una columna `hogares`, cambia `mean()` por `weighted.mean(pct, hogares)`.
+
+```{r}
+#| label: desc-nacional
+desc_nac <- alim_long |>
+  group_by(Rubro = rubro_lab) |>
+  summarise(Media = mean(pct), DE = sd(pct), Mín = min(pct), Mediana = median(pct),
+            Máx = max(pct), CV = 100 * sd(pct) / mean(pct)) |>
+  arrange(desc(Media))
+tabla(desc_nac, "Participación (%) de cada rubro en el gasto en alimentos — promedio de entidades")
+```
+
+**Interpretación.** Cuatro rubros concentran más del 60 % del gasto alimentario estatal promedio: alimentos fuera del hogar, carnes, cereales y otros alimentos. El coeficiente de variación (CV) muestra cuáles rubros varían más entre estados. Los de CV alto (pescado, azúcar, bebidas, alimentos fuera del hogar) son los mejores candidatos a diferenciar regiones. Los de CV bajo, como los cereales, forman una canasta básica bastante homogénea en todo el país.
+
+## Medias por zona
+
+```{r}
+#| label: desc-zona
+desc_zona <- alim_long |>
+  group_by(rubro_lab, ZONA) |>
+  summarise(media = mean(pct), .groups = "drop") |>
+  pivot_wider(names_from = ZONA, values_from = media) |>
+  mutate(`Sur − Norte` = SUR - NORTE) |>
+  rename(Rubro = rubro_lab)
+tabla(desc_zona, "Participación media (%) por zona geográfica")
+```
+
+```{r}
+#| label: fig-zona
+#| fig-height: 6
+#| fig-cap: "Participación media de cada rubro por zona"
+alim_long |>
+  group_by(rubro_lab, ZONA) |>
+  summarise(media = mean(pct), .groups = "drop") |>
+  ggplot(aes(x = media, y = fct_rev(rubro_lab), fill = ZONA)) +
+  geom_col(position = position_dodge(width = .8), width = .75) +
+  scale_fill_viridis_d(option = "D", end = .85) +
+  labs(x = "% del gasto en alimentos", y = NULL, fill = "Zona")
+```
+
+**Interpretación.** Aparece un gradiente geográfico claro:
+
+- **Norte:** mayor peso de bebidas (≈10 % contra ≈6 % en el Centro), huevo, tubérculos y especias. El clima cálido y seco y los patrones de consumo más industrializados pueden explicar el gasto en bebidas.
+- **Centro:** mayor gasto en alimentos fuera del hogar (≈19 %), frutas y verduras. Es coherente con su mayor urbanización (CDMX, Estado de México, Jalisco) y con la oferta hortofrutícola de la región.
+- **Sur:** mayor peso de carnes (≈20 %), pescado, azúcar y café, y menor peso de leche y alimentos fuera del hogar. Esto refleja tanto la dieta costera y tropical como, posiblemente, niveles de ingreso más bajos: una parte mayor del presupuesto se dedica a productos básicos preparados en casa (ley de Engel aplicada a la composición del gasto).
+
+## Medias por entidad
+
+```{r}
+#| label: desc-entidad
+alim |>
+  select(Entidad = NOM_ENT, Zona = ZONA, all_of(vars_alim)) |>
+  arrange(Zona, Entidad) |>
+  rename_with(~ etiquetas[.x], all_of(vars_alim)) |>
+  tabla("Participación (%) por entidad", dig = 1) |>
+  scroll_box(height = "400px")
+```
+
+## Mapas coropléticos
+
+Se une el shapefile del Marco Geoestadístico (`00ent.shp`) mediante `CVE_ENT`.
+
+
+```{r}
+#| label: mapa-prep
+#| eval: !expr tiene_mapa
+mx_shp <- st_read(ruta_shp, quiet = TRUE)
+
+# Si falta el .prj, se asigna la proyección oficial del INEGI (Lambert, EPSG:6372)
+if (is.na(st_crs(mx_shp))) mx_shp <- st_set_crs(mx_shp, 6372)
+
+# Llave de unión: CVE_ENT, o CVEGEO, o (si falta el .dbf) el orden oficial 01–32
+if (!"CVE_ENT" %in% names(mx_shp)) {
+  if ("CVEGEO" %in% names(mx_shp)) {
+    mx_shp$CVE_ENT <- mx_shp$CVEGEO
+  } else if (nrow(mx_shp) == 32) {
+    mx_shp$CVE_ENT <- sprintf("%02d", 1:32)   # el archivo del INEGI viene ordenado por clave
+  } else {
+    stop("El shapefile no trae claves de entidad y no tiene 32 polígonos.")
+  }
+}
+
+mx_shp <- mx_shp |>
+  st_make_valid() |>
+  st_simplify(dTolerance = 1000, preserveTopology = TRUE) |>  # aligera el mapa (~1 km); el HTML pesa menos
+  st_transform(4326) |>
+  mutate(CVE_ENT = str_pad(as.character(CVE_ENT), 2, pad = "0")) |>
+  select(CVE_ENT)
+
+mapa_alim <- mx_shp |> left_join(alim, by = "CVE_ENT")
+if (any(is.na(mapa_alim$ZONA))) warning("Algunas entidades no se unieron con los datos.")
+```
+
+```{r}
+#| label: fig-mapa-zonas
+#| eval: !expr tiene_mapa
+#| fig-cap: "Clasificación de las entidades por zona"
+ggplot(mapa_alim) +
+  geom_sf(aes(fill = ZONA), color = "white", linewidth = .2) +
+  scale_fill_viridis_d(end = .85) +
+  labs(fill = "Zona") +
+  theme_void()
+```
+
+```{r}
+#| label: fig-mapas-rubros
+#| eval: !expr tiene_mapa
+#| fig-height: 8
+#| fig-cap: "Participación (%) de rubros seleccionados en el gasto en alimentos"
+rubros_mapa <- c("carnes", "leche", "frutas", "bebidas", "ali_fuera", "tuberculo")
+
+mapas <- map(rubros_mapa, \(v)
+  ggplot(mapa_alim) +
+    geom_sf(aes(fill = .data[[v]]), color = "white", linewidth = .1) +
+    scale_fill_viridis_c(option = "magma", direction = -1, name = "%") +
+    labs(title = etiquetas[[v]]) +
+    theme_void(base_size = 10))
+
+if (tiene_patchwork) {
+  print(patchwork::wrap_plots(mapas, ncol = 2))
+} else {
+  walk(mapas, print)
+}
+```
+
+```{r}
+#| label: fig-alternativa-sin-mapa
+#| eval: !expr (!tiene_mapa)
+#| fig-height: 7
+#| fig-cap: "Alternativa al mapa (falta el shapefile): participación por entidad en rubros seleccionados"
+rubros_mapa <- c("carnes", "leche", "frutas", "bebidas", "ali_fuera", "tuberculo")
+alim_long |>
+  filter(rubro %in% rubros_mapa) |>
+  ggplot(aes(x = pct, y = reorder(ABR_ENT, as.numeric(ZONA)), color = ZONA)) +
+  geom_point(size = 2) +
+  facet_wrap(~ rubro_lab, scales = "free_x", ncol = 3) +
+  scale_color_viridis_d(end = .85) +
+  labs(x = "% del gasto en alimentos", y = NULL, color = "Zona")
+```
+
+**Interpretación.** Los mapas confirman que las diferencias no son aleatorias, sino que forman bloques contiguos. La península de Yucatán y el Golfo (Tabasco, Campeche) concentran el mayor peso de carnes y el menor de leche. La frontera norte destaca por bebidas y tubérculos. El altiplano central, por frutas y alimentos fuera del hogar. Esta autocorrelación espacial sugiere que la geografía (clima, producción local, cultura alimentaria) y el ingreso actúan juntos.
+
+## Diagramas de caja por zona
+
+```{r}
+#| label: fig-boxplots
+#| fig-height: 10
+#| fig-cap: "Distribución por zona. Línea discontinua = media nacional; rombo rojo = media de la zona"
+medias_nac <- alim_long |> group_by(rubro_lab) |> summarise(media_nac = mean(pct))
+
+ggplot(alim_long, aes(x = ZONA, y = pct, fill = ZONA)) +
+  geom_boxplot(alpha = .6, outlier.shape = NA) +
+  geom_jitter(width = .12, size = 1, alpha = .5) +
+  geom_hline(data = medias_nac, aes(yintercept = media_nac), linetype = "dashed", color = "grey30") +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 2.8, fill = "red") +
+  facet_wrap(~ rubro_lab, scales = "free_y", ncol = 3) +
+  scale_fill_viridis_d(end = .85, guide = "none") +
+  labs(x = NULL, y = "% del gasto en alimentos")
+```
+
+**Interpretación.** Cuando las cajas quedan desplazadas de la línea nacional y casi no se traslapan (bebidas, frutas, tubérculos, leche), es señal de que las diferencias entre zonas son grandes comparadas con la variación dentro de cada zona. Eso es justo lo que el ANOVA pone a prueba formalmente. En cereales y otros alimentos las cajas se enciman casi por completo, lo que anticipa que no habrá diferencias significativas.
+
+# Estimación por intervalos
+
+## Intervalos de confianza para la media
+
+Una media muestral es una estimación puntual: un solo número que casi seguro no coincide exactamente con el valor poblacional. El intervalo de confianza al 95 % da un **rango de valores plausibles** para la media verdadera. Como $n$ es pequeño y la varianza poblacional es desconocida, se usa la distribución $t$ de Student:
+
+$$
+\bar x \pm t_{1-\alpha/2,\ n-1}\,\frac{s}{\sqrt n}
+$$
+
+La interpretación correcta: si repitiéramos el muestreo muchas veces, el 95 % de los intervalos construidos así contendría la media verdadera.
+
+```{r}
+#| label: ic-funcion
+ic_media <- function(x, nivel = 1 - alpha) {
+  n  <- length(x); m <- mean(x); ee <- sd(x) / sqrt(n)
+  tc <- qt(1 - (1 - nivel) / 2, df = n - 1)
+  tibble(n = n, media = m, ee = ee, t_crit = tc, li = m - tc * ee, ls = m + tc * ee)
+}
+```
+
+### Nivel nacional
+
+```{r}
+#| label: ic-nacional
+ic_nac <- alim_long |>
+  group_by(Rubro = rubro_lab) |>
+  reframe(ic_media(pct)) |>
+  mutate(Amplitud = ls - li) |>
+  arrange(desc(media))
+
+ic_nac |>
+  rename(Media = media, `Error estándar` = ee, `t crítico` = t_crit,
+         `Límite inferior` = li, `Límite superior` = ls) |>
+  tabla("Intervalos de confianza al 95 % para la participación media nacional (%)", dig = 3)
+
+# Comprobación con t.test() para la variable objetivo
+t.test(alim[[var_obj]], conf.level = 1 - alpha)$conf.int
+```
+
+**Interpretación.** Con 95 % de confianza, la participación media estatal de las carnes en el gasto en alimentos está entre 16.3 % y 18.8 %. Para los alimentos fuera del hogar, entre 16.1 % y 18.5 %, y para los cereales, entre 13.8 % y 15.1 %. Los intervalos son estrechos (1–2.5 puntos) porque la variación entre estados es moderada. Aun así, con solo 32 observaciones conviene leerlos como rangos, no como valores exactos.
+
+### Por zona
+
+```{r}
+#| label: ic-zona
+ic_zona <- alim_long |>
+  group_by(rubro_lab, ZONA) |>
+  reframe(ic_media(pct))
+
+ic_zona |>
+  filter(rubro_lab %in% etiquetas[c(var_obj, "bebidas", "leche", "frutas")]) |>
+  select(Rubro = rubro_lab, Zona = ZONA, n, Media = media, `Lím. inf.` = li, `Lím. sup.` = ls) |>
+  tabla("IC 95 % por zona para rubros seleccionados")
+```
+
+```{r}
+#| label: fig-ic-zona
+#| fig-height: 9
+#| fig-cap: "Media e IC 95 % por zona. La línea discontinua es la media nacional"
+ggplot(ic_zona, aes(x = ZONA, y = media, color = ZONA)) +
+  geom_hline(data = medias_nac, aes(yintercept = media_nac), linetype = "dashed", color = "grey50") +
+  geom_pointrange(aes(ymin = li, ymax = ls), linewidth = .8) +
+  facet_wrap(~ rubro_lab, scales = "free_y", ncol = 3) +
+  scale_color_viridis_d(end = .85, guide = "none") +
+  labs(x = NULL, y = "% del gasto en alimentos")
+```
+
+**Interpretación.** Cuando los intervalos de dos zonas **no se traslapan**, es una señal visual fuerte de diferencia. En bebidas, el intervalo del Norte (9.2 %–11.6 %) queda completamente arriba del Centro (5.2 %–7.0 %). En carnes, el Norte (14.2 %–15.6 %) queda debajo del Centro (16.3 %–19.3 %). El intervalo del Sur en carnes es muy ancho (16.4 %–24.2 %): tiene pocas entidades (8) y una gran dispersión interna, sobre todo por Tabasco. Ojo: que dos intervalos se traslapen *no* prueba que las medias sean iguales. Para eso está la prueba de hipótesis formal de la siguiente sección.
+
+# Pruebas de hipótesis para dos medias ($\mu_1 \neq \mu_2$)
+
+## Planteamiento
+
+Antes de comparar las tres zonas a la vez (ANOVA), se comparan los dos extremos geográficos, **Norte contra Sur**, con una prueba $t$ para dos muestras independientes:
+
+$$
+H_0:\ \mu_{\text{Norte}} = \mu_{\text{Sur}} \qquad \text{vs.} \qquad H_1:\ \mu_{\text{Norte}} \neq \mu_{\text{Sur}}, \qquad \alpha = 0.05
+$$
+
+Se usa la versión de **Welch**, que no supone varianzas iguales. Con grupos pequeños y desbalanceados (10 contra 8) es la opción más segura:
+
+$$
+t = \frac{\bar x_1 - \bar x_2}{\sqrt{\dfrac{s_1^2}{n_1} + \dfrac{s_2^2}{n_2}}}, \qquad
+gl \approx \frac{\left(\dfrac{s_1^2}{n_1} + \dfrac{s_2^2}{n_2}\right)^2}{\dfrac{(s_1^2/n_1)^2}{n_1 - 1} + \dfrac{(s_2^2/n_2)^2}{n_2 - 1}}
+$$
+
+```{r}
+#| label: parametros-t
+zonas_t <- c("NORTE", "SUR")   # <-- cambia aquí las dos zonas a comparar
+```
+
+## Cálculo paso a paso (variable objetivo)
+
+```{r}
+#| label: t-manual
+x1 <- alim |> filter(ZONA == zonas_t[1]) |> pull(var_obj)
+x2 <- alim |> filter(ZONA == zonas_t[2]) |> pull(var_obj)
+
+n1 <- length(x1); n2 <- length(x2)
+m1 <- mean(x1);   m2 <- mean(x2)
+v1 <- var(x1);    v2 <- var(x2)
+ee_dif <- sqrt(v1 / n1 + v2 / n2)
+t_obs  <- (m1 - m2) / ee_dif
+gl_w   <- (v1 / n1 + v2 / n2)^2 / ((v1 / n1)^2 / (n1 - 1) + (v2 / n2)^2 / (n2 - 1))
+t_crit <- qt(1 - alpha / 2, gl_w)
+p_t    <- 2 * pt(-abs(t_obs), gl_w)
+
+tibble(Concepto = c(paste("Media", zonas_t[1]), paste("Media", zonas_t[2]), "Diferencia",
+                    "Error estándar de la diferencia", "t observado", "gl (Welch)",
+                    "t crítico (±)", "p-valor",
+                    "IC 95 % de la diferencia (inf.)", "IC 95 % de la diferencia (sup.)"),
+       Valor = c(m1, m2, m1 - m2, ee_dif, t_obs, gl_w, t_crit, p_t,
+                 (m1 - m2) - t_crit * ee_dif, (m1 - m2) + t_crit * ee_dif)) |>
+  tabla(paste0("Prueba t de Welch paso a paso — ", etiquetas[var_obj]), dig = 4)
+```
+
+## Con `t.test()` y prueba de varianzas
+
+```{r}
+#| label: t-formal
+datos_t <- alim |> filter(ZONA %in% zonas_t) |> mutate(ZONA = droplevels(ZONA))
+
+t.test(reformulate("ZONA", var_obj), data = datos_t, var.equal = FALSE)
+var.test(reformulate("ZONA", var_obj), data = datos_t)            # F para igualdad de varianzas
+wilcox.test(reformulate("ZONA", var_obj), data = datos_t, exact = FALSE)  # alternativa no paramétrica
+```
+
+**Interpretación (carnes).** El Norte destina en promedio 5.4 puntos porcentuales **menos** a carnes que el Sur: $t \approx -3.23$ con $gl \approx 7.9$ y $p \approx 0.013 < 0.05$. **Se rechaza $H_0$.** El IC 95 % de la diferencia no contiene el cero, lo que confirma la conclusión. La prueba $F$ muestra varianzas muy distintas entre zonas (el Sur es mucho más disperso), lo que justifica haber usado Welch en lugar de la $t$ clásica con varianza combinada.
+
+## Los 15 rubros: Norte contra Sur
+
+```{r}
+#| label: t-todos
+t_todos <- map_dfr(vars_alim, \(v) {
+  tt <- t.test(reformulate("ZONA", v), data = datos_t, var.equal = FALSE)
+  tibble(rubro = v,
+         media_1 = tt$estimate[1], media_2 = tt$estimate[2],
+         diferencia = tt$estimate[1] - tt$estimate[2],
+         t = tt$statistic, gl = tt$parameter, p = tt$p.value,
+         li = tt$conf.int[1], ls = tt$conf.int[2])
+}) |>
+  mutate(p_BH = p.adjust(p, method = "BH"),
+         `Decisión (α individual)` = if_else(p < alpha, "Rechaza H0", "No rechaza H0"),
+         `Decisión (BH)` = if_else(p_BH < alpha, "Rechaza H0", "No rechaza H0")) |>
+  arrange(p)
+
+t_todos |>
+  mutate(rubro = etiquetas[rubro]) |>
+  rename(Rubro = rubro, !!paste("Media", zonas_t[1]) := media_1, !!paste("Media", zonas_t[2]) := media_2,
+         Diferencia = diferencia, `IC inf.` = li, `IC sup.` = ls, `p ajustado (BH)` = p_BH) |>
+  tabla(paste("Prueba t de Welch:", zonas_t[1], "contra", zonas_t[2]), dig = 3) |>
+  row_spec(which(t_todos$p < alpha), bold = TRUE)
+```
+
+```{r}
+#| label: fig-t-dif
+#| fig-height: 5
+#| fig-cap: "Diferencia de medias (Norte − Sur) con IC 95 %. Si el intervalo cruza el cero, la diferencia no es significativa"
+t_todos |>
+  mutate(rubro = fct_reorder(etiquetas[rubro], diferencia),
+         sig = if_else(p < alpha, "p < 0.05", "No significativa")) |>
+  ggplot(aes(x = diferencia, y = rubro, color = sig)) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(xmin = li, xmax = ls)) +
+  scale_color_manual(values = c("p < 0.05" = "#440154", "No significativa" = "grey60")) +
+  labs(x = paste("Diferencia de medias (", zonas_t[1], "−", zonas_t[2], "), puntos porcentuales"),
+       y = NULL, color = NULL)
+```
+
+**Interpretación.** Con $\alpha = 0.05$ en cada prueba, cuatro rubros difieren entre Norte y Sur:
+
+- **El Norte gasta más en** tubérculos ($p = 0.0001$), leche ($p = 0.016$) y bebidas ($p = 0.016$).
+- **El Sur gasta más en** carnes ($p = 0.013$).
+
+Huevo, especias y azúcar quedan al borde ($p$ entre 0.05 y 0.07). Pero al ajustar por las 15 pruebas simultáneas (Benjamini-Hochberg), **solo los tubérculos siguen siendo significativos**. Esto muestra el problema de las comparaciones múltiples y la baja potencia de comparar grupos de 8–10 estados. Por eso el siguiente paso es el ANOVA, que usa la información de las tres zonas a la vez (incluido el Centro, con 14 estados) y gana potencia.
+
+# Pruebas de hipótesis: ANOVA de una vía
+
+## Planteamiento
+
+Para cada rubro $j$, con $\mu_{N}, \mu_{C}, \mu_{S}$ como participaciones medias poblacionales de cada zona:
+
+$$
+H_0:\ \mu_{N} = \mu_{C} = \mu_{S} \qquad \text{vs.} \qquad H_1:\ \exists\, (g,h)\ \text{tal que}\ \mu_g \neq \mu_h
+$$
+
+con nivel de significancia $\alpha = 0.05$. Primero se desarrolla el procedimiento completo para una variable objetivo y después se aplica a los 15 rubros con corrección por pruebas múltiples.
+
+```{r}
+#| label: parametros-anova
+factor_anova <- "ZONA"     # <-- con datos a nivel hogar podría ser "NOM_ENT"
+```
+
+## Descomposición de la varianza paso a paso
+
+$$
+SST = \underbrace{\sum_{g} n_g(\bar y_g - \bar y)^2}_{SSB} + \underbrace{\sum_g\sum_i (y_{ig} - \bar y_g)^2}_{SSW},
+\qquad
+F = \frac{SSB/(k-1)}{SSW/(N-k)}
+$$
+
+```{r}
+#| label: anova-manual
+datos_a <- alim |> select(y = all_of(var_obj), g = all_of(factor_anova))
+
+media_gral <- mean(datos_a$y)
+res_grupos <- datos_a |>
+  group_by(g) |>
+  summarise(n = n(), media = mean(y), varianza = var(y),
+            SSB_g = n * (media - media_gral)^2,
+            SSW_g = sum((y - media)^2))
+
+tabla(res_grupos |> rename(Zona = g), paste0("Componentes por grupo — ", etiquetas[var_obj]), dig = 3)
+
+k   <- nlevels(datos_a$g)
+N   <- nrow(datos_a)
+SSB <- sum(res_grupos$SSB_g)
+SSW <- sum(res_grupos$SSW_g)
+SST <- sum((datos_a$y - media_gral)^2)
+MSB <- SSB / (k - 1)
+MSW <- SSW / (N - k)
+F_obs  <- MSB / MSW
+F_crit <- qf(1 - alpha, k - 1, N - k)
+p_val  <- pf(F_obs, k - 1, N - k, lower.tail = FALSE)
+eta2   <- SSB / SST
+
+tibble(
+  Fuente = c("Entre grupos (SSB)", "Dentro de grupos (SSW)", "Total (SST)"),
+  SC  = c(SSB, SSW, SST),
+  gl  = c(k - 1, N - k, N - 1),
+  CM  = c(MSB, MSW, NA),
+  F   = c(F_obs, NA, NA),
+  `p-valor` = c(p_val, NA, NA)
+) |> tabla("Tabla ANOVA construida a mano", dig = 4)
+
+cat(sprintf("Comprobación SSB + SSW = SST: %.6f = %.6f\nF crítico (α = %.2f): %.3f | η² = %.3f\n",
+            SSB + SSW, SST, alpha, F_crit, eta2))
+```
+
+## Modelo formal con `aov()`
+
+```{r}
+#| label: anova-aov
+modelo <- aov(reformulate(factor_anova, var_obj), data = alim)
+summary(modelo)
+```
+
+**Interpretación (carnes).** La tabla hecha a mano y `aov()` dan el mismo resultado: $F(2, 29) \approx 7.6$, $p \approx 0.002 < 0.05$. **Se rechaza $H_0$**: la participación de las carnes en el gasto alimentario no es igual en las tres zonas. El tamaño del efecto $\eta^2 \approx 0.34$ indica que la zona explica cerca de un tercio de la variación entre estados en este rubro, un efecto grande. En términos económicos, en el Sur una mayor fracción del presupuesto alimentario va a proteína animal (≈20 % contra ≈15 % en el Norte). Esto se debe a una combinación de precios relativos, dieta costera y menor gasto en comida fuera del hogar.
+
+## Verificación de supuestos
+
+```{r}
+#| label: supuestos
+supuestos <- tibble(
+  Prueba = c("Shapiro-Wilk (normalidad de residuos)",
+             "Bartlett (homocedasticidad)",
+             "Fligner-Killeen (homocedasticidad, robusta)",
+             "Kruskal-Wallis (alternativa no paramétrica)"),
+  Estadístico = c(shapiro.test(residuals(modelo))$statistic,
+                  bartlett.test(reformulate(factor_anova, var_obj), alim)$statistic,
+                  fligner.test(reformulate(factor_anova, var_obj), alim)$statistic,
+                  kruskal.test(reformulate(factor_anova, var_obj), alim)$statistic),
+  `p-valor` = c(shapiro.test(residuals(modelo))$p.value,
+                bartlett.test(reformulate(factor_anova, var_obj), alim)$p.value,
+                fligner.test(reformulate(factor_anova, var_obj), alim)$p.value,
+                kruskal.test(reformulate(factor_anova, var_obj), alim)$p.value)
+)
+tabla(supuestos, "Supuestos del ANOVA y prueba robusta", dig = 4)
+```
+
+```{r}
+#| label: fig-residuos
+#| fig-height: 3.5
+#| fig-cap: "Diagnóstico de residuos del modelo ANOVA"
+par(mfrow = c(1, 2)); plot(modelo, which = 1:2); par(mfrow = c(1, 1))
+```
+
+**Lectura.** En carnes, los supuestos del ANOVA clásico **no se cumplen**:
+
+- Shapiro-Wilk rechaza la normalidad de los residuos ($W = 0.906$, $p = 0.009$).
+- Bartlett ($p = 0.0004$) y Fligner-Killeen ($p = 0.033$) rechazan la igualdad de varianzas. La varianza del Sur está inflada sobre todo por Tabasco (30.3 % del gasto en carnes, atípico según la regla IQR).
+
+Por eso la prueba de referencia es **Kruskal-Wallis**, que no exige normalidad. Su resultado ($H = 13.98$, $p = 0.0009$) confirma la conclusión del ANOVA: **la diferencia entre zonas en carnes es robusta**, aunque los valores exactos de $F$ y de los intervalos de Tukey deben leerse con cautela. Un ejercicio de sensibilidad recomendable es repetir el análisis sin Tabasco (marcador en la sección de valores atípicos).
+
+## ANOVA para los 15 rubros
+
+Al hacer 15 pruebas, la probabilidad de al menos un falso positivo crece (≈54 % con $\alpha = 0.05$). Por eso se ajustan los p-valores con Benjamini-Hochberg (FDR).
+
+```{r}
+#| label: anova-todos
+anova_todos <- map_dfr(vars_alim, \(v) {
+  m  <- aov(reformulate("ZONA", v), data = alim)
+  s  <- summary(m)[[1]]
+  tibble(rubro = v,
+         F = s$`F value`[1],
+         p = s$`Pr(>F)`[1],
+         eta2 = s$`Sum Sq`[1] / sum(s$`Sum Sq`),
+         p_KW = kruskal.test(reformulate("ZONA", v), alim)$p.value)
+}) |>
+  mutate(p_BH = p.adjust(p, method = "BH"),
+         Decisión = if_else(p_BH < alpha, "Rechaza H0", "No rechaza H0")) |>
+  arrange(p)
+
+anova_todos |>
+  mutate(rubro = etiquetas[rubro]) |>
+  rename(Rubro = rubro, `p ANOVA` = p, `η²` = eta2, `p Kruskal-Wallis` = p_KW, `p ajustado (BH)` = p_BH) |>
+  tabla("ANOVA por zona para cada rubro (ordenado por p-valor)", dig = 4) |>
+  row_spec(which(anova_todos$p_BH < alpha), bold = TRUE)
+```
+
+**Interpretación.** 10 de los 15 rubros muestran diferencias significativas entre zonas después del ajuste FDR:
+
+- **Efectos muy grandes** ($\eta^2 > 0.5$, la zona explica más de la mitad de la variación entre estados): tubérculos, bebidas y frutas.
+- **Efectos grandes** ($\eta^2$ entre 0.30 y 0.42): especias, café, leche, carnes, huevo y alimentos fuera del hogar.
+
+Al contrastar con Kruskal-Wallis aparecen tres matices:
+
+- **Leche:** ANOVA significativo, pero Kruskal-Wallis queda en el límite ($p = 0.051$). La diferencia está impulsada por los valores muy bajos de cuatro estados del Sur (Campeche, Chiapas, Tabasco y Yucatán, todos atípicos).
+- **Azúcar:** ANOVA significativo ($p_{BH} = 0.019$), pero Kruskal-Wallis no ($p = 0.11$). Es el resultado **menos robusto**, dependiente del valor atípico de Chiapas.
+- **Verduras:** caso inverso. No es significativo con ANOVA ajustado ($p_{BH} = 0.08$), pero sí con Kruskal-Wallis ($p = 0.034$). Se trata de una diferencia débil.
+
+Cereales, aceites, pescado y otros alimentos no difieren entre zonas. El resultado económico central es que **la canasta básica de cereales es nacional**, mientras que **los rubros de complemento y de estilo de vida (bebidas, frutas, comida fuera del hogar) son regionales**.
+
+## Comparaciones múltiples de Tukey (`multcomp`)
+
+El ANOVA dice *que* hay diferencias; Tukey dice *entre qué zonas*. Con 3 zonas solo hay 3 comparaciones por rubro (45 en total), así que el cálculo es instantáneo. Aun así, se mantiene la lógica de guardar resultados en `.rds`, que se vuelve necesaria si el factor es `NOM_ENT` con datos a nivel hogar (32 grupos → 496 pares por variable).
+
+```{r}
+#| label: tukey
+rubros_sig <- anova_todos |> filter(p_BH < alpha) |> pull(rubro)
+
+calcular_tukey <- function(vars) {
+  map(set_names(vars), \(v) {
+    m <- aov(reformulate("ZONA", v), data = alim)
+    glht(m, linfct = mcp(ZONA = "Tukey"))
+  })
+}
+
+# Si hay un .rds con las mismas variables, se reutiliza; si no, se calcula y se guarda
+if (file.exists(ruta_rds) && setequal(names(readRDS(ruta_rds)), rubros_sig)) {
+  tukey_list <- readRDS(ruta_rds)
+} else {
+  tukey_list <- calcular_tukey(rubros_sig)
+  saveRDS(tukey_list, ruta_rds)
+}
+
+# Detalle para la variable objetivo
+summary(tukey_list[[var_obj]])
+```
+
+```{r}
+#| label: tukey-tabla
+tukey_tabla <- imap_dfr(tukey_list, \(g, v) {
+  s <- summary(g)$test
+  tibble(Rubro = etiquetas[v], Comparación = names(s$coefficients),
+         Diferencia = s$coefficients, `p ajustado` = as.numeric(s$pvalues))
+})
+tabla(tukey_tabla, "Comparaciones de Tukey en rubros significativos", dig = 4) |>
+  row_spec(which(tukey_tabla$`p ajustado` < alpha), bold = TRUE) |>
+  scroll_box(height = "400px")
+```
+
+## Letras de agrupación sobre los boxplots
+
+Las zonas que **comparten letra** no difieren significativamente entre sí ($\alpha = 0.05$).
+
+```{r}
+#| label: fig-cld
+#| fig-height: 9
+#| fig-cap: "Boxplots con letras de Tukey (rubros con diferencias significativas)"
+letras <- imap_dfr(tukey_list, \(g, v) {
+  l <- cld(g, level = 1 - alpha)$mcletters$Letters
+  tibble(rubro = v, ZONA = factor(names(l), levels = levels(alim$ZONA)), letra = l)
+})
+
+pos_letras <- alim_long |>
+  filter(rubro %in% rubros_sig) |>
+  group_by(rubro, ZONA) |>
+  summarise(y = max(pct), .groups = "drop") |>
+  group_by(rubro) |>
+  mutate(y = y + 0.08 * diff(range(y)) + 0.05 * max(y)) |>
+  left_join(letras, by = c("rubro", "ZONA")) |>
+  mutate(rubro_lab = factor(etiquetas[rubro], levels = etiquetas))
+
+alim_long |>
+  filter(rubro %in% rubros_sig) |>
+  ggplot(aes(ZONA, pct, fill = ZONA)) +
+  geom_boxplot(alpha = .6, outlier.shape = NA) +
+  geom_jitter(width = .12, size = 1, alpha = .5) +
+  geom_hline(data = filter(medias_nac, rubro_lab %in% etiquetas[rubros_sig]),
+             aes(yintercept = media_nac), linetype = "dashed", color = "grey30") +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 2.5, fill = "red") +
+  geom_text(data = pos_letras, aes(y = y, label = letra), size = 4.5, fontface = "bold") +
+  facet_wrap(~ rubro_lab, scales = "free_y", ncol = 3) +
+  scale_fill_viridis_d(end = .85, guide = "none") +
+  labs(x = NULL, y = "% del gasto en alimentos")
+```
+
+**Interpretación de los contrastes clave:**
+
+- **Carnes:** Norte y Sur difieren ($p \approx 0.002$). El Centro queda en una posición intermedia y no se distingue de ninguna de las dos (letras *a*, *ab*, *b*).
+- **Leche:** el Sur es significativamente menor que Norte y Centro, que forman un solo grupo. Esto es coherente con una menor tradición lechera tropical y, posiblemente, con menor ingreso.
+- **Bebidas:** el Norte se separa claramente de Centro y Sur.
+- **Frutas:** el Centro se separa de Norte y Sur.
+- **Alimentos fuera del hogar:** la diferencia significativa es Centro contra Sur. Refleja el contraste entre la vida metropolitana del altiplano y los hogares más rurales del sureste.
+
+# Análisis de Componentes Principales (PCA)
+
+## Justificación y estimación
+
+El ANOVA examina los rubros uno por uno. El PCA resume los 15 rubros en pocas dimensiones latentes, es decir, *perfiles de consumo* que agrupan estados parecidos. Las variables se centran y estandarizan (`scale. = TRUE`) porque sus escalas son muy distintas: un punto porcentual en alimentos fuera del hogar (media ≈ 17 %) no equivale a uno en especias (media ≈ 0.8 %).
+
+```{r}
+#| label: pca
+X <- alim |> select(all_of(vars_alim)) |> as.data.frame()
+rownames(X) <- alim$ABR_ENT
+
+pca <- prcomp(X, center = TRUE, scale. = TRUE)
+```
+
+## Eigenvalores y varianza explicada
+
+```{r}
+#| label: eigen
+eig <- get_eigenvalue(pca)
+eig |>
+  as_tibble(rownames = "Componente") |>
+  rename(Eigenvalor = eigenvalue, `% varianza` = variance.percent,
+         `% acumulado` = cumulative.variance.percent) |>
+  tabla("Eigenvalores y varianza explicada", dig = 3) |>
+  row_spec(which(eig$eigenvalue > 1), bold = TRUE)
+```
+
+```{r}
+#| label: fig-scree
+#| fig-cap: "Scree plot"
+fviz_eig(pca, addlabels = TRUE, barfill = viridis(1, begin = .4), barcolor = NA,
+         ncp = 10, main = NULL) +
+  geom_hline(yintercept = 100 / length(vars_alim), linetype = "dashed", color = "red")
+```
+
+**Interpretación.** La varianza está repartida: CP1 ≈ 29 %, CP2 ≈ 22 %, CP3 ≈ 18 %, CP4 ≈ 11 %. Con el criterio de Kaiser (eigenvalor > 1) se retienen 4 componentes, que juntos explican ≈ 81 %. El primer plano factorial (CP1–CP2) captura poco más de la mitad de la información, suficiente para identificar patrones pero no para todo. El **último eigenvalor es ≈ 0** por la restricción de suma 100: uno de los rubros es combinación lineal exacta de los otros 14. No es un error, es la huella de los datos composicionales.
+
+## Cargas (*loadings*)
+
+```{r}
+#| label: loadings
+pca$rotation[, 1:4] |>
+  as_tibble(rownames = "rubro") |>
+  mutate(rubro = etiquetas[rubro]) |>
+  rename(Rubro = rubro) |>
+  tabla("Matriz de cargas (rotation) — primeros 4 componentes", dig = 3) |>
+  column_spec(2:5, color = "white",
+              background = spec_color(abs(as.vector(pca$rotation[, 1])), option = "D", end = .8))
+```
+
+## Contribución de las variables
+
+```{r}
+#| label: fig-pca-var
+#| fig-cap: "Círculo de correlaciones (coloreado por contribución)"
+fviz_pca_var(pca, col.var = "contrib", repel = TRUE,
+             gradient.cols = viridis(3, end = .9)) +
+  labs(title = NULL)
+```
+
+```{r}
+#| label: fig-contrib
+#| fig-height: 4
+#| fig-cap: "Contribución (%) de cada rubro a CP1 y CP2. Línea roja = contribución esperada bajo uniformidad"
+c1 <- fviz_contrib(pca, choice = "var", axes = 1, fill = viridis(1, begin = .3), color = NA) + labs(title = "CP1")
+c2 <- fviz_contrib(pca, choice = "var", axes = 2, fill = viridis(1, begin = .6), color = NA) + labs(title = "CP2")
+if (tiene_patchwork) print(patchwork::wrap_plots(c1, c2)) else { print(c1); print(c2) }
+```
+
+**Interpretación económica de los componentes.** Los signos de las cargas pueden invertirse entre programas (Python, R, distintas versiones). Lo que importa es qué variables quedan en polos opuestos.
+
+- **CP1 (≈29 %): canasta tradicional cocinada en casa contra alimentos procesados y servicios.** En un polo están cereales, verduras, azúcar, aceites, huevo y frutas, insumos para preparar comida en el hogar. En el polo opuesto, otros alimentos (procesados), bebidas y alimentos fuera del hogar. Chiapas, Oaxaca, Tlaxcala, Veracruz, Hidalgo y Puebla, entidades con mayor incidencia de pobreza y ruralidad, quedan en el extremo de la canasta tradicional. Yucatán, Quintana Roo, Campeche, Colima y Nayarit quedan en el extremo opuesto. CP1 puede leerse como un **eje de modernización o terciarización del consumo alimentario**, asociado al ingreso y al turismo.
+- **CP2 (≈22 %): patrón norteño contra patrón urbano del centro.** De un lado, bebidas, huevo, café, especias, tubérculos y aceites. Del otro, frutas, alimentos fuera del hogar, carnes y verduras. Separa a Sonora, Nuevo León, Durango, Chihuahua, Baja California Sur y Coahuila de CDMX, Morelos, Tlaxcala, Michoacán y Jalisco. Es la versión multivariada de lo que mostró el ANOVA en bebidas y frutas.
+
+## Proyección de entidades y biplot
+
+```{r}
+#| label: fig-pca-ind
+#| fig-cap: "Entidades en el plano CP1–CP2 con elipses de confianza por zona"
+fviz_pca_ind(pca, geom.ind = "point", col.ind = alim$ZONA, palette = viridis(3, end = .85),
+             addEllipses = TRUE, ellipse.type = "confidence", legend.title = "Zona",
+             pointsize = 2.5, mean.point = TRUE) +
+  geom_text(aes(label = alim$ABR_ENT), vjust = -0.8, size = 3) +
+  labs(title = NULL)
+```
+
+```{r}
+#| label: fig-biplot
+#| fig-height: 7
+#| fig-cap: "Biplot: entidades y rubros en el primer plano factorial"
+fviz_pca_biplot(pca, repel = TRUE, col.var = "grey30", col.ind = alim$ZONA,
+                palette = viridis(3, end = .85), legend.title = "Zona",
+                label = "all", labelsize = 3) +
+  labs(title = NULL)
+```
+
+```{r}
+#| label: fig-plotly
+#| fig-cap: "Proyección interactiva (pasa el cursor sobre cada punto)"
+scores <- as_tibble(pca$x[, 1:3]) |> bind_cols(alim |> select(NOM_ENT, ABR_ENT, ZONA))
+p_int <- ggplot(scores, aes(PC1, PC2, color = ZONA,
+                            text = paste0(NOM_ENT, "<br>CP1: ", round(PC1, 2), "<br>CP2: ", round(PC2, 2)))) +
+  geom_hline(yintercept = 0, color = "grey70") + geom_vline(xintercept = 0, color = "grey70") +
+  geom_point(size = 3) +
+  scale_color_viridis_d(end = .85) +
+  labs(x = sprintf("CP1 (%.1f %%)", eig[1, 2]), y = sprintf("CP2 (%.1f %%)", eig[2, 2]), color = "Zona")
+ggplotly(p_int, tooltip = "text")
+```
+
+**Interpretación.** Las elipses del Norte y del Centro se separan sobre todo a lo largo de CP2, lo que confirma que la diferencia entre ambas zonas es de *tipo* de consumo, no de nivel de desarrollo. El Sur no forma un bloque homogéneo. La península de Yucatán (alto peso de procesados y comida fuera, por la economía turística) queda lejos de Chiapas y Oaxaca (canasta tradicional). Esto matiza al ANOVA: la "zona Sur" agrupa realidades alimentarias muy distintas, y una regionalización más fina (por ejemplo, Península contra Pacífico Sur contra Golfo) podría explicar mejor la variación.
+
+## Sensibilidad: PCA con transformación CLR
+
+Para respetar la naturaleza composicional de los datos, se aplica el log-cociente centrado $\text{clr}(x_j) = \ln x_j - \frac{1}{D}\sum_{k}\ln x_k$ antes del PCA. Si los patrones principales se mantienen, las conclusiones anteriores son robustas a la restricción de suma constante.
+
+```{r}
+#| label: pca-clr
+X_clr   <- log(X) - rowMeans(log(X))
+pca_clr <- prcomp(X_clr, center = TRUE, scale. = TRUE)
+
+tibble(Componente = paste0("CP", 1:4),
+       `% var. (porcentajes)` = get_eigenvalue(pca)[1:4, 2],
+       `% var. (CLR)`         = get_eigenvalue(pca_clr)[1:4, 2],
+       `|cor| scores`         = abs(diag(cor(pca$x[, 1:4], pca_clr$x[, 1:4])))) |>
+  tabla("Comparación PCA original contra PCA-CLR", dig = 3)
+```
+
+Una correlación absoluta alta (> 0.8) entre los *scores* de ambos análisis indica que el componente describe el mismo patrón con o sin transformación.
+
+**Resultado:**
+
+- La varianza explicada es casi idéntica en ambos análisis: 29.4 % contra 28.5 % en CP1 y 22.2 % contra 20.7 % en CP2.
+- **CP1 es razonablemente robusto** ($|r| = 0.78$): el eje "canasta tradicional contra procesados y servicios" no es un artefacto de la suma constante.
+- **CP2 es frágil** ($|r| = 0.57$): su lectura (Norte contra Centro urbano) depende en parte de la escala porcentual. Por eso, las conclusiones principales del PCA deben apoyarse sobre todo en CP1.
+- CP4 es muy estable ($|r| = 0.95$).
+
+# Agrupamiento (clusters)
+
+## Justificación
+
+El ANOVA comparó zonas **definidas de antemano** (Norte, Centro, Sur). El agrupamiento hace la pregunta al revés: **sin decirle nada de geografía**, ¿qué estados se parecen entre sí por la forma en que reparten su gasto en alimentos? Si los grupos que salen coinciden con las zonas, la regionalización oficial es adecuada. Si no, los datos sugieren una regionalización alternativa.
+
+Se trabaja con los 15 rubros **estandarizados** (media 0, desviación 1), igual que en el PCA. Sin estandarizar, los rubros grandes (carnes, comida fuera ≈ 17 %) dominarían la distancia y los pequeños (especias, café < 1 %) no contarían.
+
+```{r}
+#| label: clus-datos
+X_clus <- scale(X)   # X viene de la sección de PCA (rownames = ABR_ENT)
+
+# Función auxiliar: mapa de clusters (o gráfico alternativo si no hay shapefile)
+mapa_cluster <- function(grupos, titulo, paleta = "Set2") {
+  df_g <- tibble(ABR_ENT = names(grupos), cluster = factor(grupos))
+  if (tiene_mapa) {
+    mapa_alim |>
+      mutate(ABR_ENT = as.character(ABR_ENT)) |>
+      left_join(df_g, by = "ABR_ENT") |>
+      ggplot() +
+      geom_sf(aes(fill = cluster), color = "gray50", linewidth = .2) +
+      scale_fill_brewer(palette = paleta) +
+      labs(title = titulo, fill = "Cluster") +
+      theme_void() +
+      theme(plot.title = element_text(size = 14, face = "bold"))
+  } else {
+    alim |>
+      mutate(ABR_ENT = as.character(ABR_ENT)) |>
+      left_join(df_g, by = "ABR_ENT") |>
+      ggplot(aes(x = ZONA, y = fct_reorder(ABR_ENT, as.numeric(cluster)), fill = cluster)) +
+      geom_tile(color = "white") +
+      scale_fill_brewer(palette = paleta) +
+      labs(title = paste(titulo, "(sin shapefile)"), x = "Zona", y = NULL, fill = "Cluster")
+  }
+}
+
+# Función auxiliar: tabla cluster contra zona
+tabla_cluster_zona <- function(grupos, cap) {
+  table(Cluster = grupos, Zona = alim$ZONA[match(names(grupos), alim$ABR_ENT)]) |>
+    as.data.frame.matrix() |>
+    rownames_to_column("Cluster") |>
+    tabla(cap, dig = 0)
+}
+```
+
+## Matriz de distancias
+
+```{r}
+#| label: fig-dist
+#| fig-width: 9
+#| fig-height: 8
+#| fig-cap: "Matriz de distancias euclidianas entre entidades (datos estandarizados)"
+dist_eucl <- dist(X_clus, method = "euclidean")
+fviz_dist(dist_eucl, lab_size = 7,
+          gradient = list(low = "#FDE725", mid = "white", high = "#440154"))
+```
+
+**Interpretación.** Cada cuadro mide qué tan distinta es la canasta alimentaria de dos estados. Amarillo significa muy parecidos y morado, muy distintos. Al reordenarse, aparecen bloques: los estados fronterizos del norte se parecen mucho entre sí, igual que los de la península de Yucatán. Chiapas y Tabasco son los más "alejados" del resto.
+
+## ¿Cuántos grupos? (número óptimo de clusters)
+
+```{r}
+#| label: fig-nbclust
+#| fig-height: 4
+#| fig-cap: "Método del codo (izquierda) y silueta promedio (derecha) para k-medias"
+set.seed(123)
+g_wss <- fviz_nbclust(X_clus, kmeans, method = "wss", k.max = 8, nstart = 25) + labs(title = "Codo (WSS)")
+g_sil <- fviz_nbclust(X_clus, kmeans, method = "silhouette", k.max = 8, nstart = 25) + labs(title = "Silueta")
+if (tiene_patchwork) print(patchwork::wrap_plots(g_wss, g_sil)) else { print(g_wss); print(g_sil) }
+```
+
+**Interpretación.** El codo muestra que la suma de cuadrados dentro de los grupos baja mucho hasta $k = 4$ y después se aplana. La silueta promedio también es máxima (≈ 0.28) en $k = 4$. Por eso se usan **4 grupos** como referencia, sin perder de vista la solución $k = 3$ (comparable con las 3 zonas oficiales). Una silueta de 0.25–0.30 indica una estructura **débil pero real**: los grupos existen, pero con fronteras difusas, algo esperable en patrones de consumo.
+
+## Agrupamiento jerárquico
+
+Se construyen dendrogramas con cuatro métodos de enlace. Cada uno define de forma distinta la distancia entre dos grupos:
+
+- **Completo:** la distancia entre los elementos *más lejanos* de cada grupo.
+- **Simple:** la distancia entre los *más cercanos*. Tiende a "encadenar" observaciones.
+- **Promedio:** el promedio de todas las distancias entre pares.
+- **Ward.D2:** une los grupos que menos aumentan la varianza interna. Produce grupos compactos y de tamaño parecido.
+
+```{r}
+#| label: parametro-k
+k_jer <- 4   # <-- número de grupos para cortar los dendrogramas
+```
+
+::: panel-tabset
+
+### Completo
+
+```{r}
+#| label: fig-hc-complete
+#| fig-width: 10
+#| fig-height: 7
+hc_complete <- hclust(dist_eucl, method = "complete")
+fviz_dend(hc_complete, k = k_jer, cex = 0.8, k_colors = "jco", rect = TRUE,
+          rect_border = "jco", rect_fill = TRUE, main = "Enlace completo")
+grp_complete <- cutree(hc_complete, k = k_jer)
+```
+
+```{r}
+#| label: hc-complete-res
+fviz_cluster(list(data = X_clus, cluster = grp_complete), palette = "jco",
+             ellipse.type = "convex", repel = TRUE, show.clust.cent = FALSE,
+             ggtheme = theme_bw(), main = "Enlace completo en el plano CP1–CP2")
+tabla_cluster_zona(grp_complete, "Enlace completo: clusters contra zonas")
+```
+
+```{r}
+#| label: fig-mapa-complete
+#| fig-width: 8
+#| fig-height: 6
+mapa_cluster(grp_complete, "Clusters: enlace completo", "Set3")
+```
+
+### Simple
+
+```{r}
+#| label: fig-hc-single
+#| fig-width: 10
+#| fig-height: 7
+hc_single <- hclust(dist_eucl, method = "single")
+fviz_dend(hc_single, k = k_jer, cex = 0.8, k_colors = "jco", rect = TRUE,
+          rect_border = "jco", rect_fill = TRUE, main = "Enlace simple")
+grp_single <- cutree(hc_single, k = k_jer)
+```
+
+```{r}
+#| label: hc-single-res
+fviz_cluster(list(data = X_clus, cluster = grp_single), palette = "jco",
+             ellipse.type = "convex", repel = TRUE, show.clust.cent = FALSE,
+             ggtheme = theme_bw(), main = "Enlace simple en el plano CP1–CP2")
+tabla_cluster_zona(grp_single, "Enlace simple: clusters contra zonas")
+```
+
+```{r}
+#| label: fig-mapa-single
+#| fig-width: 8
+#| fig-height: 6
+mapa_cluster(grp_single, "Clusters: enlace simple", "Set3")
+```
+
+### Promedio
+
+```{r}
+#| label: fig-hc-average
+#| fig-width: 10
+#| fig-height: 7
+hc_average <- hclust(dist_eucl, method = "average")
+fviz_dend(hc_average, k = k_jer, cex = 0.8, k_colors = "jco", rect = TRUE,
+          rect_border = "jco", rect_fill = TRUE, main = "Enlace promedio")
+grp_average <- cutree(hc_average, k = k_jer)
+```
+
+```{r}
+#| label: hc-average-res
+fviz_cluster(list(data = X_clus, cluster = grp_average), palette = "jco",
+             ellipse.type = "convex", repel = TRUE, show.clust.cent = FALSE,
+             ggtheme = theme_bw(), main = "Enlace promedio en el plano CP1–CP2")
+tabla_cluster_zona(grp_average, "Enlace promedio: clusters contra zonas")
+```
+
+```{r}
+#| label: fig-mapa-average
+#| fig-width: 8
+#| fig-height: 6
+mapa_cluster(grp_average, "Clusters: enlace promedio", "Set3")
+```
+
+### Ward.D2
+
+```{r}
+#| label: fig-hc-ward
+#| fig-width: 10
+#| fig-height: 7
+hc_ward <- hclust(dist_eucl, method = "ward.D2")
+fviz_dend(hc_ward, k = k_jer, cex = 0.8, k_colors = "jco", rect = TRUE,
+          rect_border = "jco", rect_fill = TRUE, main = "Ward.D2")
+grp_ward <- cutree(hc_ward, k = k_jer)
+```
+
+```{r}
+#| label: hc-ward-res
+fviz_cluster(list(data = X_clus, cluster = grp_ward), palette = "jco",
+             ellipse.type = "convex", repel = TRUE, show.clust.cent = FALSE,
+             ggtheme = theme_bw(), main = "Ward.D2 en el plano CP1–CP2")
+tabla_cluster_zona(grp_ward, "Ward.D2: clusters contra zonas")
+```
+
+```{r}
+#| label: fig-mapa-ward
+#| fig-width: 8
+#| fig-height: 6
+mapa_cluster(grp_ward, "Clusters: Ward.D2", "Set3")
+```
+
+:::
+
+### Comparación de métodos
+
+```{r}
+#| label: hc-comparacion
+sil_prom <- function(g) mean(cluster::silhouette(g, dist_eucl)[, "sil_width"])
+tibble(
+  Método = c("Completo", "Simple", "Promedio", "Ward.D2"),
+  `Tamaño de los grupos` = map_chr(list(grp_complete, grp_single, grp_average, grp_ward),
+                                   \(g) paste(sort(table(g), decreasing = TRUE), collapse = " / ")),
+  `Silueta promedio` = map_dbl(list(grp_complete, grp_single, grp_average, grp_ward), sil_prom),
+  `Correlación cofenética` = map_dbl(list(hc_complete, hc_single, hc_average, hc_ward),
+                                     \(h) cor(dist_eucl, cophenetic(h)))
+) |> tabla("Comparación de métodos de enlace (k = 4)", dig = 3)
+```
+
+**Interpretación.**
+
+- **El enlace simple produce un grupo gigante** con casi todos los estados y deja aislados a uno o dos casos extremos (por ejemplo, Chiapas o Tabasco). Es el efecto de "encadenamiento" típico de este método, y no sirve para regionalizar.
+- **El enlace promedio** tiene un problema parecido, aunque menos marcado.
+- **El enlace completo** separa bien la península (Campeche, Quintana Roo, Yucatán) y el par Chiapas–Tabasco, pero junta en un solo bloque a casi todo el Norte con buena parte del Centro.
+- **Ward.D2 da la solución más equilibrada y con mayor silueta** (≈ 0.27), y es la que se interpreta a continuación. La correlación cofenética mide qué tan bien respeta el dendrograma las distancias originales. Suele ser más alta en el enlace promedio, pero eso no garantiza grupos útiles.
+
+**Los cuatro grupos de Ward.D2:**
+
+1. **Norte:** Baja California, Baja California Sur, Coahuila, Chihuahua, Durango, Nuevo León, Sinaloa, Sonora, Tamaulipas y San Luis Potosí.
+2. **Centro (altiplano):** Aguascalientes, CDMX, Estado de México, Guanajuato, Hidalgo, Jalisco, Michoacán, Morelos, Puebla, Querétaro, Tlaxcala, Zacatecas, Colima y Nayarit.
+3. **Sur tradicional:** Chiapas, Guerrero, Oaxaca, Tabasco y Veracruz.
+4. **Península de Yucatán:** Campeche, Quintana Roo y Yucatán.
+
+El agrupamiento **recupera casi por completo la zona Norte** (con San Luis Potosí "migrando" desde el Centro) y **divide el Sur en dos bloques muy distintos**. Esto confirma, con un método totalmente distinto, lo que ya insinuaba el PCA.
+
+## K-medias
+
+A diferencia del jerárquico, k-medias necesita fijar $k$ de antemano y busca los $k$ centros que minimizan la variación dentro de cada grupo. Como el resultado depende del arranque aleatorio, se fija una semilla y se prueban 25 arranques (`nstart = 25`).
+
+::: panel-tabset
+
+### K = 3
+
+```{r}
+#| label: km3
+set.seed(123)
+km3 <- kmeans(X_clus, centers = 3, nstart = 25)
+fviz_cluster(km3, data = X_clus, palette = "jco", ellipse.type = "euclid",
+             star.plot = TRUE, repel = TRUE, ggtheme = theme_bw(), main = "K-medias, k = 3")
+tabla_cluster_zona(km3$cluster, "K-medias (k = 3): clusters contra zonas")
+```
+
+```{r}
+#| label: fig-mapa-km3
+#| fig-width: 8
+#| fig-height: 6
+mapa_cluster(km3$cluster, "K-medias, k = 3", "Set2")
+```
+
+### K = 4
+
+```{r}
+#| label: km4
+set.seed(123)
+km4 <- kmeans(X_clus, centers = 4, nstart = 25)
+fviz_cluster(km4, data = X_clus, palette = "jco", ellipse.type = "euclid",
+             star.plot = TRUE, repel = TRUE, ggtheme = theme_bw(), main = "K-medias, k = 4")
+tabla_cluster_zona(km4$cluster, "K-medias (k = 4): clusters contra zonas")
+```
+
+```{r}
+#| label: fig-mapa-km4
+#| fig-width: 8
+#| fig-height: 6
+mapa_cluster(km4$cluster, "K-medias, k = 4", "Set2")
+```
+
+:::
+
+**Interpretación.**
+
+- **Con $k = 3$**, k-medias **no** reproduce las tres zonas oficiales:
+  - Un grupo es claramente el **Norte** (9 de sus 10 estados son norteños, más San Luis Potosí).
+  - Otro reúne estados de **canasta tradicional** del Centro y del Sur (Chiapas, Oaxaca, Guerrero, Veracruz, Puebla, Tlaxcala, Hidalgo…).
+  - El tercero junta estados **urbanos y turísticos** con mucho gasto en procesados y comida fuera (CDMX, Jalisco, Yucatán, Quintana Roo, Colima…).
+
+  Es decir, con tres grupos el criterio que ordena a los estados es el **estilo de consumo** (el CP1 del PCA), no la latitud.
+- **Con $k = 4$** aparece la regionalización más nítida:
+  - Norte.
+  - Centro.
+  - Sur del Golfo y Pacífico (Chiapas, Oaxaca, Tabasco, Veracruz).
+  - Península y Pacífico costero (Campeche, Quintana Roo, Yucatán, Colima, Nayarit).
+
+  La coincidencia con Ward.D2 es alta, lo que da **solidez** al resultado: dos algoritmos distintos llegan a grupos casi iguales.
+
+*Nota:* los números de cluster (1, 2, 3, 4) son etiquetas arbitrarias y pueden cambiar de una corrida a otra o entre computadoras. Lo que importa es qué estados quedan juntos.
+
+## Perfil de los grupos
+
+```{r}
+#| label: perfil-clusters
+perfil <- alim |>
+  mutate(cluster = factor(km4$cluster[as.character(ABR_ENT)])) |>
+  group_by(cluster) |>
+  summarise(Entidades = paste(sort(as.character(ABR_ENT)), collapse = ", "),
+            n = n(), across(all_of(vars_alim), mean))
+
+perfil |>
+  select(Cluster = cluster, n, Entidades) |>
+  tabla("Composición de los grupos (k-medias, k = 4)")
+
+perfil |>
+  select(cluster, all_of(vars_alim)) |>
+  pivot_longer(-cluster, names_to = "rubro", values_to = "media") |>
+  mutate(rubro = etiquetas[rubro]) |>
+  pivot_wider(names_from = cluster, names_prefix = "Cluster ", values_from = media) |>
+  rename(Rubro = rubro) |>
+  tabla("Participación media (%) de cada rubro por cluster", dig = 1)
+```
+
+```{r}
+#| label: fig-perfil-heat
+#| fig-height: 5
+#| fig-cap: "Perfil estandarizado de cada cluster (puntuación z promedio). Morado = por debajo del promedio nacional; amarillo = por encima"
+as_tibble(X_clus, rownames = "ABR_ENT") |>
+  mutate(cluster = factor(km4$cluster[ABR_ENT])) |>
+  pivot_longer(all_of(vars_alim), names_to = "rubro", values_to = "z") |>
+  group_by(cluster, rubro) |>
+  summarise(z = mean(z), .groups = "drop") |>
+  mutate(rubro = factor(etiquetas[rubro], levels = rev(etiquetas))) |>
+  ggplot(aes(x = cluster, y = rubro, fill = z)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = round(z, 1)), size = 3.2) +
+  scale_fill_viridis_c(option = "D") +
+  labs(x = "Cluster", y = NULL, fill = "z")
+```
+
+**Interpretación económica de los perfiles (k = 4):**
+
+- **Norte (≈10 estados):** gasta mucho más en **bebidas** (≈10.5 % contra ≈6 % en otros grupos), huevo, tubérculos, especias y café, y menos en carnes (≈14.5 %). Refleja clima cálido y seco, mayor ingreso relativo y una dieta más industrializada.
+- **Centro (≈13 estados):** perfil cercano al promedio nacional, con el mayor peso de **frutas y verduras** y comida fuera del hogar alto (≈18 %). Corresponde a economías urbanas y diversificadas del altiplano.
+- **Sur tradicional (Chiapas, Oaxaca, Tabasco, Veracruz):** el mayor peso de **carnes (≈22.6 %)**, cereales, azúcar, aceites y café, y el menor gasto en comida fuera del hogar (≈13 %) y en leche. Es la canasta de hogares con menor ingreso y más rurales, que cocinan en casa con insumos básicos (ley de Engel).
+- **Península y costa del Pacífico (Campeche, Quintana Roo, Yucatán, Colima, Nayarit):** destaca por **otros alimentos (≈18 %)**, que incluye procesados y preparados, y por mucha comida fuera del hogar, con poco gasto en verduras, aceites y leche. Es consistente con economías turísticas y de servicios.
+
+## Clusters contra zonas oficiales
+
+```{r}
+#| label: concordancia
+# Índice de Rand ajustado (ARI), implementado con R base
+ari <- function(a, b) {
+  tab <- table(a, b); n <- sum(tab)
+  s_ij <- sum(choose(tab, 2))
+  s_a  <- sum(choose(rowSums(tab), 2))
+  s_b  <- sum(choose(colSums(tab), 2))
+  esp  <- s_a * s_b / choose(n, 2)
+  (s_ij - esp) / ((s_a + s_b) / 2 - esp)
+}
+zona_de <- function(g) alim$ZONA[match(names(g), alim$ABR_ENT)]
+
+tibble(
+  Comparación = c("Ward.D2 (k = 4) contra k-medias (k = 4)",
+                  "Ward.D2 (k = 4) contra zonas oficiales",
+                  "K-medias (k = 4) contra zonas oficiales",
+                  "K-medias (k = 3) contra zonas oficiales"),
+  `Índice de Rand ajustado` = c(ari(grp_ward, km4$cluster),
+                                ari(grp_ward, zona_de(grp_ward)),
+                                ari(km4$cluster, zona_de(km4$cluster)),
+                                ari(km3$cluster, zona_de(km3$cluster)))
+) |> tabla("Concordancia entre agrupaciones (1 = idénticas, 0 = como al azar)", dig = 3)
+```
+
+**Interpretación.** El índice de Rand ajustado (ARI) mide qué tanto coinciden dos clasificaciones, sin importar los números de las etiquetas:
+
+- **Ward.D2 y k-medias (k = 4) coinciden mucho** (ARI ≈ 0.78). El resultado no depende del algoritmo.
+- **Ward.D2 coincide bastante con las zonas oficiales** (ARI ≈ 0.72). Recupera casi todo el Norte y el Centro, y la discrepancia se concentra en el Sur, que se divide en dos grupos.
+- **K-medias con $k = 3$ apenas coincide con las zonas** (ARI ≈ 0.30). Con solo tres grupos, el algoritmo prefiere ordenar a los estados por *estilo de consumo* (tradicional contra urbano/turístico) y no por latitud.
+
+**Conclusión del agrupamiento:** la regionalización Norte/Centro/Sur es razonable, pero **le falta una cuarta región**. Para análisis de política alimentaria convendría separar la península de Yucatán del sur tradicional (Chiapas, Oaxaca, Guerrero, Tabasco, Veracruz).
+
+# Conclusiones
+
+1. **La estructura del gasto en alimentos difiere significativamente entre zonas** en 10 de 15 rubros (ANOVA con ajuste FDR), con efectos grandes en tubérculos, bebidas y frutas ($\eta^2 > 0.5$). Las pruebas no paramétricas confirman casi todos los resultados; las excepciones son leche (marginal) y azúcar (no robusto). Cereales, aceites, pescado y otros alimentos forman una base común nacional.
+2. **Perfiles regionales:** el Norte gasta proporcionalmente más en bebidas, huevo y tubérculos. El Centro, en frutas y alimentos fuera del hogar. El Sur, en carnes, azúcar y café, y menos en leche y comida fuera del hogar.
+3. **El PCA revela dos ejes de diferenciación:** uno de *modernización del consumo* (canasta tradicional contra procesados y servicios), relacionado con ingreso y urbanización, y uno *regional-cultural* (Norte contra Centro urbano). El primero es robusto a la transformación CLR; el segundo es más frágil.
+4. **Estimación e inferencia para dos medias:** los intervalos de confianza son estrechos a nivel nacional. Las pruebas $t$ de Welch entre Norte y Sur encuentran diferencias individuales en carnes, leche, bebidas y tubérculos, pero solo los tubérculos sobreviven a la corrección por pruebas múltiples. Esto subraya la baja potencia de comparar grupos de 8–10 estados.
+5. **Clusters:** sin usar información geográfica, Ward.D2 y k-medias coinciden en 4 grupos: Norte, Centro, Sur tradicional y Península (con la costa del Pacífico). Los datos respaldan al Norte como región, pero **dividen el Sur en dos patrones de consumo opuestos**.
+6. **Limitaciones:** en varios rubros no se cumplen los supuestos de normalidad y homocedasticidad (por ejemplo, carnes, por Tabasco), lo que obliga a apoyarse en Kruskal-Wallis. Con $n = 32$ entidades la potencia estadística es baja y las inferencias son ecológicas. La clasificación Norte/Centro/Sur esconde heterogeneidad dentro del Sur. Un siguiente paso natural es replicar el análisis con microdatos del `concentradohogar` (ENIGH), ponderados con `factor`, y controlar por ingreso corriente (por ejemplo, por deciles) para separar el efecto geográfico del efecto ingreso.
+
+# Información de la sesión
+
+```{r}
+#| label: session
+sessionInfo()
+```
